@@ -481,9 +481,20 @@ uint8_t emotionCategory = 0, emotionIndexPercent = 50;
 int8_t emotionChoice = -1;
 uint8_t emotionObserveCount = 1, emotionObserveMinutes = 1;
 uint8_t emotionGroundingTiming = 1, emotionGroundingAction = 10;
-uint32_t emotionCancelPressedAt = 0;
-bool emotionCancelPressValid = false;
-uint32_t emotionMiddlePressedAt = 0;  // long-press middle = force sync
+// Long press on a bottom button: only time during which the finger was actually seen counts, so a stalled loop
+// cannot turn a tap into a long press.
+uint8_t emotionHoldZone = 0;          // 0 none, 1 middle button (force sync), 2 right button (settings)
+uint32_t emotionHoldMs = 0, emotionHoldSeenAt = 0;
+bool emotionHoldFired = false;        // the long press already acted: ignore the rest of this touch
+// Requests the UI hands to the network task (idle -> requested by the UI -> done by the task -> idle).
+enum : uint8_t { EMO_JOB_IDLE, EMO_JOB_REQUESTED, EMO_JOB_DONE };
+volatile uint8_t emotionSyncJob = EMO_JOB_IDLE, emotionWithdrawJob = EMO_JOB_IDLE;
+bool emotionSyncConnected = false;
+uint8_t emotionSyncBefore = 0, emotionSyncUploaded = 0;
+String emotionWithdrawId, emotionWithdrawBody;
+int emotionWithdrawCode = 0;
+String emotionUploadingId;            // local id being uploaded right now (guarded by EmoQueueLock)
+String emotionSyncedLocalId, emotionSyncedServerId;   // last record uploaded from the queue (same guard)
 uint8_t emotionSettingsPage = 0;
 uint8_t emotionRecordsPage = 0;
 uint32_t companionNavPressStarted = 0;
@@ -646,7 +657,7 @@ void haptic(uint8_t ms = 25) {
   M5.Power.setVibration(0);
 }
 
-bool drawBottomActionIcon(const char* label, int centerX, int top = 218) {
+bool drawBottomActionIcon(const char* label, int centerX, int top = 218, LovyanGFX* gfx = nullptr) {
   if (!label || !label[0]) return false;
   const uint8_t* data = nullptr;
   size_t length = 0;
@@ -666,7 +677,8 @@ bool drawBottomActionIcon(const char* label, int centerX, int top = 218) {
     data = action_clock_png; length = action_clock_png_len;
   }
   if (!data) return false;
-  M5.Display.drawPng(data, length, centerX - 10, top);
+  if (!gfx) gfx = &M5.Display;
+  gfx->drawPng(data, length, centerX - 10, top);
   return true;
 }
 
@@ -4411,48 +4423,80 @@ uint16_t emotionPanel(uint8_t strength = 12) {
   return emotionTheme(strength);
 }
 
+// Emotion pages are composed in an off-screen PSRAM canvas and pushed in one transfer, so a redraw never shows a
+// blank or half-drawn page. emoGfx points at the display itself outside a frame (or if the canvas cannot be created).
+M5Canvas emotionCanvas(&M5.Display);
+LovyanGFX* emoGfx = &M5.Display;
+
+struct EmoFrame {
+  static uint8_t depth;
+  int x, y, w, h;                       // area pushed to the display when the frame ends
+  EmoFrame(int px = 0, int py = 0, int pw = 320, int ph = 240) : x(px), y(py), w(pw), h(ph) {
+    if (depth++) return;
+    if (!emotionCanvas.getBuffer()) {
+      emotionCanvas.setColorDepth(16);
+      emotionCanvas.setPsram(true);
+      if (!emotionCanvas.createSprite(320, 240)) return;   // no memory: draw straight to the display
+      x = 0; y = 0; w = 320; h = 240;
+    }
+    emoGfx = &emotionCanvas;
+  }
+  ~EmoFrame() {
+    if (--depth || emoGfx != &emotionCanvas) return;
+    emoGfx = &M5.Display;
+    M5.Display.setClipRect(x, y, w, h);
+    emotionCanvas.pushSprite(0, 0);
+    M5.Display.clearClipRect();
+  }
+};
+uint8_t EmoFrame::depth = 0;
+
+void emoFont() { emoGfx->setFont(&SourceHanSansTC_UI8pt8b); emoGfx->setTextSize(1); }
+void emoMediumFont() { emoGfx->setFont(&SourceHanSansTC_UI14pt8b); emoGfx->setTextSize(1); }
+void emoLargeFont() { emoGfx->setFont(&SourceHanSansTC_Medium28pt7b); emoGfx->setTextSize(1); }
+
 void drawEmotionMatrixBackground() {
-  M5.Display.fillScreen(TFT_BLACK);
-  useUIFont(1);
-  M5.Display.setTextDatum(top_left);
-  M5.Display.setTextColor(emotionTheme(12), TFT_BLACK);
+  emoGfx->fillScreen(TFT_BLACK);
+  emoFont();
+  emoGfx->setTextDatum(top_left);
+  emoGfx->setTextColor(emotionTheme(12), TFT_BLACK);
   static const char matrixGlyphs[] = "01ABCDEFGHIJKLMNOPQRSTUVWXYZ<>[]{}+-";
   const uint8_t glyphCount = sizeof(matrixGlyphs) - 1;
   for (int i = 0; i < 30; ++i) {
     char glyph[2] = {matrixGlyphs[(i * 11 + emotionFormPage * 7) % glyphCount], 0};
     int x = (i * 47 + emotionFormPage * 23) % 316;
     int y = 34 + ((i * 61 + emotionFormPage * 19) % 170);
-    M5.Display.drawString(glyph, x, y);
+    emoGfx->drawString(glyph, x, y);
   }
-  M5.Display.fillRect(0, 0, 320, 34, TFT_BLACK);
-  M5.Display.fillRect(0, 212, 320, 28, TFT_BLACK);
+  emoGfx->fillRect(0, 0, 320, 34, TFT_BLACK);
+  emoGfx->fillRect(0, 212, 320, 28, TFT_BLACK);
 }
 
 void drawEmotionConnectionIndicator() {
   uint16_t color = emotionApiConnected() ? TFT_GREEN
     : (emotionApiState == EmotionApiState::Checking ? TFT_YELLOW : TFT_RED);
-  M5.Display.fillCircle(9, 13, 6, TFT_BLACK);
-  M5.Display.drawCircle(9, 13, 5, emotionTheme(55));
-  M5.Display.fillCircle(9, 13, 4, color);
+  emoGfx->fillCircle(9, 13, 6, TFT_BLACK);
+  emoGfx->drawCircle(9, 13, 5, emotionTheme(55));
+  emoGfx->fillCircle(9, 13, 4, color);
 }
 
 void drawEmotionResetIcon() {
   if (emotionFormPage >= 7) return;
   uint16_t color = emotionTheme(100);
-  M5.Display.drawCircle(300, 14, 9, color);
-  M5.Display.fillRect(299, 4, 10, 7, TFT_BLACK);
-  M5.Display.fillTriangle(307, 5, 313, 7, 309, 12, color);
+  emoGfx->drawCircle(300, 14, 9, color);
+  emoGfx->fillRect(299, 4, 10, 7, TFT_BLACK);
+  emoGfx->fillTriangle(307, 5, 313, 7, 309, 12, color);
 }
 
 void drawEmotionBottomBar(const char* left, const char* middle, const char* right) {
-  M5.Display.fillRect(0, 212, 320, 28, TFT_BLACK);
-  M5.Display.drawFastHLine(0, 214, 320, emotionTheme(32));
-  useUIFont(1);
-  M5.Display.setTextColor(emotionTheme(100), TFT_BLACK);
-  M5.Display.setTextDatum(middle_center);
-  if (!drawBottomActionIcon(left, 53)) M5.Display.drawString(left, 53, 228);
-  if (!drawBottomActionIcon(middle, 160)) M5.Display.drawString(middle, 160, 228);
-  if (!drawBottomActionIcon(right, 267)) M5.Display.drawString(right, 267, 228);
+  emoGfx->fillRect(0, 212, 320, 28, TFT_BLACK);
+  emoGfx->drawFastHLine(0, 214, 320, emotionTheme(32));
+  emoFont();
+  emoGfx->setTextColor(emotionTheme(100), TFT_BLACK);
+  emoGfx->setTextDatum(middle_center);
+  if (!drawBottomActionIcon(left, 53, 218, emoGfx)) emoGfx->drawString(left, 53, 228);
+  if (!drawBottomActionIcon(middle, 160, 218, emoGfx)) emoGfx->drawString(middle, 160, 228);
+  if (!drawBottomActionIcon(right, 267, 218, emoGfx)) emoGfx->drawString(right, 267, 228);
 }
 
 String emotionTitleText() {
@@ -4463,14 +4507,14 @@ String emotionTitleText() {
 
 void drawEmotionRow(int y, const String& label, const String& value, bool selected = false) {
   uint16_t fill = selected ? emotionPanel(20) : emotionPanel((y / 32 & 1) ? 10 : 14);
-  M5.Display.fillRoundRect(10, y, 300, 28, 5, fill);
-  M5.Display.drawRoundRect(10, y, 300, 28, 5, selected ? emotionTheme(75) : emotionTheme(30));
-  useUIFont(1);
-  M5.Display.setTextColor(selected ? emotionTheme(100) : TFT_WHITE, fill);
-  M5.Display.setTextDatum(middle_left);
-  M5.Display.drawString(label, 18, y + 14);
-  M5.Display.setTextDatum(middle_right);
-  M5.Display.drawString(value, 302, y + 14);
+  emoGfx->fillRoundRect(10, y, 300, 28, 5, fill);
+  emoGfx->drawRoundRect(10, y, 300, 28, 5, selected ? emotionTheme(75) : emotionTheme(30));
+  emoFont();
+  emoGfx->setTextColor(selected ? emotionTheme(100) : TFT_WHITE, fill);
+  emoGfx->setTextDatum(middle_left);
+  emoGfx->drawString(label, 18, y + 14);
+  emoGfx->setTextDatum(middle_right);
+  emoGfx->drawString(value, 302, y + 14);
 }
 
 // Four large rows fill the space between the title and the bottom bar.
@@ -4479,84 +4523,85 @@ static constexpr int EMOTION_BIG_ROW_PITCH = 44;
 void drawEmotionBigRow(uint8_t index, const String& label, const String& value, bool selectable = false) {
   int y = EMOTION_BIG_ROW_TOP + index * EMOTION_BIG_ROW_PITCH;
   uint16_t fill = emotionPanel(selectable ? 20 : ((index & 1) ? 10 : 14));
-  M5.Display.fillRoundRect(8, y, 304, EMOTION_BIG_ROW_PITCH - 4, 8, fill);
-  M5.Display.drawRoundRect(8, y, 304, EMOTION_BIG_ROW_PITCH - 4, 8, selectable ? emotionTheme(75) : emotionTheme(30));
-  useUIMediumFont();
-  M5.Display.setTextDatum(middle_left);
-  M5.Display.setTextColor(selectable ? emotionTheme(100) : emotionTheme(75), fill);
-  M5.Display.drawString(label, 18, y + (EMOTION_BIG_ROW_PITCH - 4) / 2);
-  M5.Display.setClipRect(150, y + 2, 156, EMOTION_BIG_ROW_PITCH - 8);
-  M5.Display.setTextDatum(middle_right);
-  M5.Display.setTextColor(TFT_WHITE, fill);
-  M5.Display.drawString(value, 302, y + (EMOTION_BIG_ROW_PITCH - 4) / 2);
-  M5.Display.clearClipRect();
+  emoGfx->fillRoundRect(8, y, 304, EMOTION_BIG_ROW_PITCH - 4, 8, fill);
+  emoGfx->drawRoundRect(8, y, 304, EMOTION_BIG_ROW_PITCH - 4, 8, selectable ? emotionTheme(75) : emotionTheme(30));
+  emoMediumFont();
+  emoGfx->setTextDatum(middle_left);
+  emoGfx->setTextColor(selectable ? emotionTheme(100) : emotionTheme(75), fill);
+  emoGfx->drawString(label, 18, y + (EMOTION_BIG_ROW_PITCH - 4) / 2);
+  emoGfx->setClipRect(150, y + 2, 156, EMOTION_BIG_ROW_PITCH - 8);
+  emoGfx->setTextDatum(middle_right);
+  emoGfx->setTextColor(TFT_WHITE, fill);
+  emoGfx->drawString(value, 302, y + (EMOTION_BIG_ROW_PITCH - 4) / 2);
+  emoGfx->clearClipRect();
 }
 
 void drawEmotionChoicePanel(int y, const char* label, const String& value, uint16_t fill, uint16_t accent) {
-  M5.Display.fillRoundRect(12, y, 296, 61, 10, fill);
-  M5.Display.drawRoundRect(12, y, 296, 61, 10, accent);
+  emoGfx->fillRoundRect(12, y, 296, 61, 10, fill);
+  emoGfx->drawRoundRect(12, y, 296, 61, 10, accent);
 
-  useUIFont(1);
-  M5.Display.setTextDatum(middle_center);
-  M5.Display.setTextColor(emotionTheme(70), fill);
-  M5.Display.drawString(label, 160, y + 13);
+  emoFont();
+  emoGfx->setTextDatum(middle_center);
+  emoGfx->setTextColor(emotionTheme(70), fill);
+  emoGfx->drawString(label, 160, y + 13);
 
   // Keep navigation separate from the value so every category and emotion is
   // rendered on exactly the same baseline and with exactly the same font.
-  M5.Display.fillTriangle(28, y + 43, 37, y + 35, 37, y + 51, accent);
-  M5.Display.fillTriangle(292, y + 43, 283, y + 35, 283, y + 51, accent);
-  M5.Display.setClipRect(44, y + 22, 232, 36);
-  useUIMediumFont();
-  M5.Display.setTextDatum(middle_center);
-  M5.Display.setTextColor(TFT_WHITE, fill);
-  M5.Display.drawString(value, 160, y + 43);
-  M5.Display.clearClipRect();
+  emoGfx->fillTriangle(28, y + 43, 37, y + 35, 37, y + 51, accent);
+  emoGfx->fillTriangle(292, y + 43, 283, y + 35, 283, y + 51, accent);
+  emoGfx->setClipRect(44, y + 22, 232, 36);
+  emoMediumFont();
+  emoGfx->setTextDatum(middle_center);
+  emoGfx->setTextColor(TFT_WHITE, fill);
+  emoGfx->drawString(value, 160, y + 43);
+  emoGfx->clearClipRect();
 }
 
 void drawEmotionRecordsRow(int y, const char* label, const String& value) {
   uint16_t fill = emotionPanel((y / 21 & 1) ? 10 : 14);
-  M5.Display.fillRoundRect(8, y, 304, 19, 5, fill);
-  M5.Display.drawRoundRect(8, y, 304, 19, 5, emotionTheme(30));
-  useUIFont(1);
-  M5.Display.setTextDatum(middle_left);
-  M5.Display.setTextColor(emotionTheme(72), fill);
-  M5.Display.drawString(label, 15, y + 10);
-  M5.Display.setClipRect(136, y + 1, 168, 17);
-  M5.Display.setTextDatum(middle_right);
-  M5.Display.setTextColor(TFT_WHITE, fill);
-  M5.Display.drawString(value, 303, y + 10);
-  M5.Display.clearClipRect();
+  emoGfx->fillRoundRect(8, y, 304, 19, 5, fill);
+  emoGfx->drawRoundRect(8, y, 304, 19, 5, emotionTheme(30));
+  emoFont();
+  emoGfx->setTextDatum(middle_left);
+  emoGfx->setTextColor(emotionTheme(72), fill);
+  emoGfx->drawString(label, 15, y + 10);
+  emoGfx->setClipRect(136, y + 1, 168, 17);
+  emoGfx->setTextDatum(middle_right);
+  emoGfx->setTextColor(TFT_WHITE, fill);
+  emoGfx->drawString(value, 303, y + 10);
+  emoGfx->clearClipRect();
 }
 
 void drawEmotionRecords() {
   if (screenNow != Screen::EmotionRecords) return;
+  EmoFrame frame;
   drawEmotionMatrixBackground();
   drawEmotionConnectionIndicator();
-  useUIFont(1);
-  M5.Display.setTextDatum(top_left);
-  M5.Display.setTextColor(emotionTheme(100), TFT_BLACK);
-  M5.Display.drawString("我的紀錄 " + String(emotionRecordsPage + 1) + "/2", 20, 5);
+  emoFont();
+  emoGfx->setTextDatum(top_left);
+  emoGfx->setTextColor(emotionTheme(100), TFT_BLACK);
+  emoGfx->drawString("我的紀錄 " + String(emotionRecordsPage + 1) + "/2", 20, 5);
 
   if (emotionRecordsState == EmotionRecordsState::Loading) {
-    useUIMediumFont();
-    M5.Display.setTextDatum(middle_center);
-    M5.Display.setTextColor(TFT_WHITE, TFT_BLACK);
-    M5.Display.drawString("讀取統計中…", 160, 101);
-    useUIFont(1);
-    M5.Display.setTextColor(emotionTheme(62), TFT_BLACK);
-    M5.Display.drawString("正在同步資料庫紀錄", 160, 139);
+    emoMediumFont();
+    emoGfx->setTextDatum(middle_center);
+    emoGfx->setTextColor(TFT_WHITE, TFT_BLACK);
+    emoGfx->drawString("讀取統計中…", 160, 101);
+    emoFont();
+    emoGfx->setTextColor(emotionTheme(62), TFT_BLACK);
+    emoGfx->drawString("正在同步資料庫紀錄", 160, 139);
   } else if (emotionRecordsState == EmotionRecordsState::Error) {
-    M5.Display.fillRoundRect(14, 55, 292, 114, 12, emotionPanel(12));
-    M5.Display.drawRoundRect(14, 55, 292, 114, 12, TFT_RED);
-    useUIMediumFont();
-    M5.Display.setTextDatum(middle_center);
-    M5.Display.setTextColor(TFT_WHITE, emotionPanel(12));
-    M5.Display.drawString("無法讀取紀錄", 160, 88);
-    useUIFont(1);
-    M5.Display.setTextColor(0xF986, emotionPanel(12));
-    M5.Display.setClipRect(24, 111, 272, 45);
-    M5.Display.drawString(emotionRecordsError, 160, 132);
-    M5.Display.clearClipRect();
+    emoGfx->fillRoundRect(14, 55, 292, 114, 12, emotionPanel(12));
+    emoGfx->drawRoundRect(14, 55, 292, 114, 12, TFT_RED);
+    emoMediumFont();
+    emoGfx->setTextDatum(middle_center);
+    emoGfx->setTextColor(TFT_WHITE, emotionPanel(12));
+    emoGfx->drawString("無法讀取紀錄", 160, 88);
+    emoFont();
+    emoGfx->setTextColor(0xF986, emotionPanel(12));
+    emoGfx->setClipRect(24, 111, 272, 45);
+    emoGfx->drawString(emotionRecordsError, 160, 132);
+    emoGfx->clearClipRect();
   } else {
     if (!emotionRecordsPage) {
       drawEmotionBigRow(0, "學習天數", String(emotionRecordsLearningDays) + " 天");
@@ -4573,29 +4618,53 @@ void drawEmotionRecords() {
   drawEmotionBottomBar(emotionRecordsPage ? "上一頁" : "重新整理", emotionRecordsPage ? "" : "下一頁", "返回");
 }
 
+void drawEmotionIndexPanel() {
+  const uint16_t panel = emotionPanel(12);
+  const uint16_t border = emotionTheme(55);
+  const uint16_t accent = emotionTheme(100);
+  emoGfx->fillRoundRect(16, 46, 288, 139, 12, panel);
+  emoGfx->drawRoundRect(16, 46, 288, 139, 12, border);
+  emoLargeFont(); emoGfx->setTextColor(TFT_WHITE, panel); emoGfx->setTextDatum(middle_center);
+  emoGfx->drawString(String(emotionIndexPercent) + "%", 160, 88);
+  const int sliderLeft = 28, sliderRight = 292, sliderY = 151;
+  int thumbX = map(emotionIndexPercent, 5, 120, sliderLeft, sliderRight);
+  emoGfx->fillRoundRect(sliderLeft, sliderY - 5, sliderRight - sliderLeft, 10, 5, emotionTheme(20));
+  emoGfx->fillRoundRect(sliderLeft, sliderY - 5, thumbX - sliderLeft, 10, 5, accent);
+  emoGfx->fillCircle(thumbX, sliderY, 12, TFT_WHITE); emoGfx->drawCircle(thumbX, sliderY, 12, accent);
+  emoFont(); emoGfx->setTextColor(emotionTheme(65), panel);
+  emoGfx->drawString("5", sliderLeft, 181); emoGfx->drawString("120", sliderRight, 181);
+}
+
+// While the slider is dragged only its panel is redrawn and transferred.
+void updateEmotionIndexPanel() {
+  EmoFrame frame(16, 46, 288, 139);
+  drawEmotionIndexPanel();
+}
+
 void drawEmotionObservation() {
   if (screenNow != Screen::EmotionObservation) return;
+  EmoFrame frame;
   drawEmotionMatrixBackground();
   const uint16_t panel = emotionPanel(12);
   const uint16_t selected = emotionPanel(22);
   const uint16_t border = emotionTheme(55);
   const uint16_t accent = emotionTheme(100);
-  useUIFont(1);
-  M5.Display.setTextColor(accent, TFT_BLACK);
-  M5.Display.setTextDatum(top_left);
+  emoFont();
+  emoGfx->setTextColor(accent, TFT_BLACK);
+  emoGfx->setTextDatum(top_left);
   drawEmotionConnectionIndicator();
-  M5.Display.drawString(emotionTitleText(), 20, 5);
+  emoGfx->drawString(emotionTitleText(), 20, 5);
   drawEmotionResetIcon();
 
   if (!emotionApiConfigured()) {
-    M5.Display.fillRoundRect(17, 48, 286, 137, 14, panel);
-    M5.Display.drawRoundRect(17, 48, 286, 137, 14, TFT_RED);
-    useUIMediumFont(); M5.Display.setTextDatum(middle_center); M5.Display.setTextColor(TFT_WHITE, panel);
-    M5.Display.drawString(emotionApiState == EmotionApiState::Checking ? "正在確認資料庫…" : "資料庫尚未連線", 160, 84);
-    useUIFont(1); M5.Display.setTextColor(emotionTheme(80), panel);
-    M5.Display.drawString(WiFi.status() != WL_CONNECTED ? "請先連接 Wi-Fi" : "請先從網頁設定登入 API", 160, 126);
-    M5.Display.setTextColor(emotionTheme(55), panel);
-    M5.Display.drawString("連線成功後才可開始填寫", 160, 156);
+    emoGfx->fillRoundRect(17, 48, 286, 137, 14, panel);
+    emoGfx->drawRoundRect(17, 48, 286, 137, 14, TFT_RED);
+    emoMediumFont(); emoGfx->setTextDatum(middle_center); emoGfx->setTextColor(TFT_WHITE, panel);
+    emoGfx->drawString(emotionApiState == EmotionApiState::Checking ? "正在確認資料庫…" : "資料庫尚未連線", 160, 84);
+    emoFont(); emoGfx->setTextColor(emotionTheme(80), panel);
+    emoGfx->drawString(WiFi.status() != WL_CONNECTED ? "請先連接 Wi-Fi" : "請先從網頁設定登入 API", 160, 126);
+    emoGfx->setTextColor(emotionTheme(55), panel);
+    emoGfx->drawString("連線成功後才可開始填寫", 160, 156);
     drawEmotionBottomBar(emotionFormPage == 0 ? "我的紀錄" : "", "", "取消");
     return;
   }
@@ -4606,28 +4675,28 @@ void drawEmotionObservation() {
                     emotionFormTime.time.hours, emotionFormTime.time.minutes};
     for (int i = 0; i < 5; ++i) {
       int x = 5 + i * 63;
-      M5.Display.fillRoundRect(x, 48, 58, 111, 8, panel);
-      M5.Display.drawRoundRect(x, 48, 58, 111, 8, border);
-      useUIFont(1); M5.Display.setTextDatum(middle_center); M5.Display.setTextColor(emotionTheme(65), panel);
-      M5.Display.drawString(labels[i], x + 29, 67);
-      M5.Display.fillTriangle(x + 25, 83, x + 33, 83, x + 29, 77, accent);
-      M5.Display.setTextColor(TFT_WHITE, panel);
+      emoGfx->fillRoundRect(x, 48, 58, 111, 8, panel);
+      emoGfx->drawRoundRect(x, 48, 58, 111, 8, border);
+      emoFont(); emoGfx->setTextDatum(middle_center); emoGfx->setTextColor(emotionTheme(65), panel);
+      emoGfx->drawString(labels[i], x + 29, 67);
+      emoGfx->fillTriangle(x + 25, 83, x + 33, 83, x + 29, 77, accent);
+      emoGfx->setTextColor(TFT_WHITE, panel);
       char value[6];
       if (i == 0) snprintf(value, sizeof(value), "%04d", values[i]);
       else snprintf(value, sizeof(value), "%02d", values[i]);
-      M5.Display.drawString(value, x + 29, 107);
-      M5.Display.fillTriangle(x + 25, 133, x + 33, 133, x + 29, 139, accent);
+      emoGfx->drawString(value, x + 29, 107);
+      emoGfx->fillTriangle(x + 25, 133, x + 33, 133, x + 29, 139, accent);
     }
-    useUIFont(1); M5.Display.setTextColor(emotionTheme(62), TFT_BLACK); M5.Display.setTextDatum(middle_center);
-    M5.Display.drawString("點上半部後退，點下半部增加", 160, 183);
+    emoFont(); emoGfx->setTextColor(emotionTheme(62), TFT_BLACK); emoGfx->setTextDatum(middle_center);
+    emoGfx->drawString("點上半部後退，點下半部增加", 160, 183);
   } else if (emotionFormPage == 1) {
     for (int i = 0; i < 8; ++i) {
       int x = (i % 2) ? 164 : 10, y = 39 + (i / 2) * 41;
       uint16_t fill = emotionTriggers[i] ? emotionPanel(30) : panel;
-      M5.Display.fillRoundRect(x, y, 146, 35, 7, fill);
-      M5.Display.drawRoundRect(x, y, 146, 35, 7, emotionTriggers[i] ? accent : border);
-      useUIFont(1); M5.Display.setTextColor(emotionTriggers[i] ? accent : TFT_WHITE, fill); M5.Display.setTextDatum(middle_center);
-      M5.Display.drawString(String(emotionTriggers[i] ? "✓ " : "") + EMOTION_TRIGGERS[i], x + 73, y + 18);
+      emoGfx->fillRoundRect(x, y, 146, 35, 7, fill);
+      emoGfx->drawRoundRect(x, y, 146, 35, 7, emotionTriggers[i] ? accent : border);
+      emoFont(); emoGfx->setTextColor(emotionTriggers[i] ? accent : TFT_WHITE, fill); emoGfx->setTextDatum(middle_center);
+      emoGfx->drawString(String(emotionTriggers[i] ? "✓ " : "") + EMOTION_TRIGGERS[i], x + 73, y + 18);
     }
   } else if (emotionFormPage == 2) {
     const char* labels[] = {"心律", "呼吸", "出汗", "身體訊號", "身體部位", "行為線索"};
@@ -4636,67 +4705,57 @@ void drawEmotionObservation() {
       emotionBodyPart < 0 ? "不填" : EMOTION_BODY_PARTS[(uint8_t)emotionBodyPart], EMOTION_BEHAVIOR_CUES[emotionBehaviorCue]};
     for (int i = 0; i < 6; ++i) {
       int x = 5 + (i % 3) * 105, y = 41 + (i / 3) * 79;
-      M5.Display.fillRoundRect(x, y, 100, 72, 8, panel);
-      M5.Display.drawRoundRect(x, y, 100, 72, 8, border);
-      useUIFont(1); M5.Display.setTextDatum(middle_center); M5.Display.setTextColor(emotionTheme(62), panel);
-      M5.Display.drawString(labels[i], x + 50, y + 17);
-      M5.Display.setTextColor(TFT_WHITE, panel);
-      M5.Display.drawString(values[i], x + 50, y + 47);
+      emoGfx->fillRoundRect(x, y, 100, 72, 8, panel);
+      emoGfx->drawRoundRect(x, y, 100, 72, 8, border);
+      emoFont(); emoGfx->setTextDatum(middle_center); emoGfx->setTextColor(emotionTheme(62), panel);
+      emoGfx->drawString(labels[i], x + 50, y + 17);
+      emoGfx->setTextColor(TFT_WHITE, panel);
+      emoGfx->drawString(values[i], x + 50, y + 47);
     }
   } else if (emotionFormPage == 3) {
     String choiceText = emotionChoice < 0 ? "未選" : EMOTION_CHOICES[emotionCategory][emotionChoice];
     drawEmotionChoicePanel(46, "類別", EMOTION_CATEGORIES[emotionCategory], selected, accent);
     drawEmotionChoicePanel(118, "情緒", choiceText, selected, accent);
     if (emotionSubmitMessage.length()) {
-      useUIFont(1); M5.Display.setTextColor(TFT_RED, TFT_BLACK);
-      M5.Display.drawString(emotionSubmitMessage, 160, 198);
+      emoFont(); emoGfx->setTextColor(TFT_RED, TFT_BLACK);
+      emoGfx->drawString(emotionSubmitMessage, 160, 198);
     }
   } else if (emotionFormPage == 4) {
-    M5.Display.fillRoundRect(16, 46, 288, 139, 12, panel);
-    M5.Display.drawRoundRect(16, 46, 288, 139, 12, border);
-    useUILargeFont(); M5.Display.setTextColor(TFT_WHITE, panel); M5.Display.setTextDatum(middle_center);
-    M5.Display.drawString(String(emotionIndexPercent) + "%", 160, 88);
-    const int sliderLeft = 28, sliderRight = 292, sliderY = 151;
-    int thumbX = map(emotionIndexPercent, 5, 120, sliderLeft, sliderRight);
-    M5.Display.fillRoundRect(sliderLeft, sliderY - 5, sliderRight - sliderLeft, 10, 5, emotionTheme(20));
-    M5.Display.fillRoundRect(sliderLeft, sliderY - 5, thumbX - sliderLeft, 10, 5, accent);
-    M5.Display.fillCircle(thumbX, sliderY, 12, TFT_WHITE); M5.Display.drawCircle(thumbX, sliderY, 12, accent);
-    useUIFont(1); M5.Display.setTextColor(emotionTheme(65), panel);
-    M5.Display.drawString("5", sliderLeft, 181); M5.Display.drawString("120", sliderRight, 181);
+    drawEmotionIndexPanel();
   } else if (emotionFormPage == 5) {
-    M5.Display.fillRoundRect(12, 48, 296, 61, 10, selected); M5.Display.drawRoundRect(12, 48, 296, 61, 10, accent);
-    M5.Display.fillRoundRect(12, 120, 296, 61, 10, selected); M5.Display.drawRoundRect(12, 120, 296, 61, 10, accent);
-    useUIFont(1); M5.Display.setTextDatum(middle_center); M5.Display.setTextColor(emotionTheme(70), selected);
-    M5.Display.drawString("觀察次數　◀ / ▶", 160, 63); M5.Display.drawString("觀察時長　◀ / ▶", 160, 135);
-    useUIMediumFont(); M5.Display.setTextColor(TFT_WHITE, selected);
-    M5.Display.drawString(String(emotionObserveCount) + " 次", 160, 89);
-    M5.Display.drawString(String(emotionObserveMinutes) + " 分鐘", 160, 161);
+    emoGfx->fillRoundRect(12, 48, 296, 61, 10, selected); emoGfx->drawRoundRect(12, 48, 296, 61, 10, accent);
+    emoGfx->fillRoundRect(12, 120, 296, 61, 10, selected); emoGfx->drawRoundRect(12, 120, 296, 61, 10, accent);
+    emoFont(); emoGfx->setTextDatum(middle_center); emoGfx->setTextColor(emotionTheme(70), selected);
+    emoGfx->drawString("觀察次數　◀ / ▶", 160, 63); emoGfx->drawString("觀察時長　◀ / ▶", 160, 135);
+    emoMediumFont(); emoGfx->setTextColor(TFT_WHITE, selected);
+    emoGfx->drawString(String(emotionObserveCount) + " 次", 160, 89);
+    emoGfx->drawString(String(emotionObserveMinutes) + " 分鐘", 160, 161);
   } else if (emotionFormPage == 6) {
-    M5.Display.fillRoundRect(12, 48, 296, 61, 10, selected); M5.Display.drawRoundRect(12, 48, 296, 61, 10, accent);
-    M5.Display.fillRoundRect(12, 120, 296, 61, 10, selected); M5.Display.drawRoundRect(12, 120, 296, 61, 10, accent);
-    useUIFont(1); M5.Display.setTextDatum(middle_center); M5.Display.setTextColor(emotionTheme(70), selected);
-    M5.Display.drawString("落地時機　◀ / ▶", 160, 63); M5.Display.drawString("落地方式　◀ / ▶", 160, 135);
-    useUIMediumFont(); M5.Display.setTextColor(TFT_WHITE, selected);
-    M5.Display.drawString(EMOTION_GROUNDING_TIMES[emotionGroundingTiming], 160, 89);
-    M5.Display.drawString(EMOTION_GROUNDING_ACTIONS[emotionGroundingAction], 160, 161);
+    emoGfx->fillRoundRect(12, 48, 296, 61, 10, selected); emoGfx->drawRoundRect(12, 48, 296, 61, 10, accent);
+    emoGfx->fillRoundRect(12, 120, 296, 61, 10, selected); emoGfx->drawRoundRect(12, 120, 296, 61, 10, accent);
+    emoFont(); emoGfx->setTextDatum(middle_center); emoGfx->setTextColor(emotionTheme(70), selected);
+    emoGfx->drawString("落地時機　◀ / ▶", 160, 63); emoGfx->drawString("落地方式　◀ / ▶", 160, 135);
+    emoMediumFont(); emoGfx->setTextColor(TFT_WHITE, selected);
+    emoGfx->drawString(EMOTION_GROUNDING_TIMES[emotionGroundingTiming], 160, 89);
+    emoGfx->drawString(EMOTION_GROUNDING_ACTIONS[emotionGroundingAction], 160, 161);
   } else {
-    M5.Display.fillRoundRect(7, 34, 306, 174, 10, panel);
-    M5.Display.drawRoundRect(7, 34, 306, 174, 10, border);
-    useUIFont(1); M5.Display.setTextColor(TFT_WHITE, panel); M5.Display.setTextDatum(top_left);
+    emoGfx->fillRoundRect(7, 34, 306, 174, 10, panel);
+    emoGfx->drawRoundRect(7, 34, 306, 174, 10, border);
+    emoFont(); emoGfx->setTextColor(TFT_WHITE, panel); emoGfx->setTextDatum(top_left);
     String triggerSummary;
     for (int i = 0; i < 8; ++i) if (emotionTriggers[i]) { if (triggerSummary.length()) triggerSummary += "、"; triggerSummary += EMOTION_TRIGGERS[i]; }
     if (!triggerSummary.length()) triggerSummary = "未選";
     const char* selectedEmotion = emotionChoice < 0 ? "未選" : EMOTION_CHOICES[emotionCategory][emotionChoice];
-    M5.Display.drawString("時間  " + emotionLocalTimeText(emotionFormTime), 13, 39);
-    M5.Display.drawString("觸發  " + triggerSummary, 13, 63);
-    M5.Display.drawString("反應  " + String(EMOTION_HEART_RATES[emotionHeartRate]) + " / " + String(EMOTION_BREATH_RATES[emotionBreathRate]), 13, 87);
-    M5.Display.drawString("情緒  " + String(EMOTION_CATEGORIES[emotionCategory]) + " · " + selectedEmotion + " " + String(emotionIndexPercent) + "%", 13, 111);
-    M5.Display.drawString("觀察  " + String(emotionObserveCount) + "次 / " + String(emotionObserveMinutes) + "分鐘", 13, 135);
-    M5.Display.drawString("落地  " + String(EMOTION_GROUNDING_TIMES[emotionGroundingTiming]) + " · " + EMOTION_GROUNDING_ACTIONS[emotionGroundingAction], 13, 159);
-    M5.Display.setTextColor(emotionSubmitMessage.length() ? accent : emotionTheme(62), panel);
+    emoGfx->drawString("時間  " + emotionLocalTimeText(emotionFormTime), 13, 39);
+    emoGfx->drawString("觸發  " + triggerSummary, 13, 63);
+    emoGfx->drawString("反應  " + String(EMOTION_HEART_RATES[emotionHeartRate]) + " / " + String(EMOTION_BREATH_RATES[emotionBreathRate]), 13, 87);
+    emoGfx->drawString("情緒  " + String(EMOTION_CATEGORIES[emotionCategory]) + " · " + selectedEmotion + " " + String(emotionIndexPercent) + "%", 13, 111);
+    emoGfx->drawString("觀察  " + String(emotionObserveCount) + "次 / " + String(emotionObserveMinutes) + "分鐘", 13, 135);
+    emoGfx->drawString("落地  " + String(EMOTION_GROUNDING_TIMES[emotionGroundingTiming]) + " · " + EMOTION_GROUNDING_ACTIONS[emotionGroundingAction], 13, 159);
+    emoGfx->setTextColor(emotionSubmitMessage.length() ? accent : emotionTheme(62), panel);
     String prompt = emotionSubmitMessage.length() ? emotionSubmitMessage :
       (emotionSubmitArmed ? "請再次確認送出；左鍵可取消" : "檢查內容後按中鍵送出");
-    M5.Display.drawString(prompt, 13, 184);
+    emoGfx->drawString(prompt, 13, 184);
   }
   if (emotionFormPage == 0) drawEmotionBottomBar("我的紀錄", "下一頁", "取消");
   else if (emotionFormPage < 7) drawEmotionBottomBar("上一頁", "下一頁", "取消");
@@ -4771,11 +4830,12 @@ String emotionReminderTimeText(uint16_t minutes) {
 
 void showEmotionSettings() {
   screenNow = Screen::EmotionSettings;
+  EmoFrame frame;
   drawEmotionMatrixBackground();
   drawEmotionConnectionIndicator();
   static const char* pageTitles[] = {"填寫提醒", "提醒方式", "提醒音量"};
-  useUIFont(1); M5.Display.setTextDatum(top_left); M5.Display.setTextColor(emotionTheme(100), TFT_BLACK);
-  M5.Display.drawString("情緒觀察設定 " + String(emotionSettingsPage + 1) + "/3 · " + pageTitles[emotionSettingsPage], 20, 5);
+  emoFont(); emoGfx->setTextDatum(top_left); emoGfx->setTextColor(emotionTheme(100), TFT_BLACK);
+  emoGfx->drawString("情緒觀察設定 " + String(emotionSettingsPage + 1) + "/3 · " + pageTitles[emotionSettingsPage], 20, 5);
   if (emotionSettingsPage == 0) {
     const char* modes[] = {"關閉", "整點提醒", "固定鬧鐘"};
     drawEmotionBigRow(0, "提醒模式", modes[emotionReminderMode], true);
@@ -5054,8 +5114,11 @@ bool flushOneEmotionRecord() {
     if (String((const char*)(items[0]["user"] | "")) != emotionApiUserId) return false;
     body = items[0]["body"] | "";
     postedId = items[0]["local_id"] | "";
+    emotionUploadingId = postedId;
   }
+  struct UploadingMark { ~UploadingMark() { EmoQueueLock lock; emotionUploadingId = ""; } } uploadingMark;
   if (!body.length()) return false;
+  String response;
   String base = normalizeEmotionApiBase(emotionApiBase);
   WiFiClientSecure secure; secure.setCACert(EMOTION_API_ROOT_CA);
   HTTPClient http; http.setTimeout(8000);
@@ -5070,12 +5133,16 @@ bool flushOneEmotionRecord() {
     HTTPClient retry; retry.setTimeout(8000);
     if (!retry.begin(retrySecure, base + "/api/collections/entries/records")) return false;
     retry.addHeader("Content-Type", "application/json"); retry.addHeader("Authorization", "Bearer " + emotionApiToken);
-    code = retry.POST(body); retry.end(); retrySecure.stop();
-  } else { http.end(); secure.stop(); }
+    code = retry.POST(body); if (code > 0) response = retry.getString(); retry.end(); retrySecure.stop();
+  } else { if (code > 0) response = http.getString(); http.end(); secure.stop(); }
   if (code != 200 && code != 201) return false;
   {
     // Re-read the file: records may have been added while the upload was running. Remove only the one sent.
     EmoQueueLock queueLock;
+    DynamicJsonDocument reply(1024);
+    emotionSyncedLocalId = postedId;
+    emotionSyncedServerId = "";
+    if (!deserializeJson(reply, response) && reply["id"].is<const char*>()) emotionSyncedServerId = reply["id"].as<String>();
     File input = SPIFFS.open("/emotion_queue.json", FILE_READ);
     if (!input) return false;
     DynamicJsonDocument queue(32768);
@@ -5100,40 +5167,56 @@ bool flushOneEmotionRecord() {
 // upload every record waiting in the offline queue.
 void drawEmotionSyncToast(const String& message) {
   // Overlay just above the bottom bar so it works on every emotion page.
-  M5.Display.fillRoundRect(10, 172, 300, 34, 10, emotionPanel(18));
-  M5.Display.drawRoundRect(10, 172, 300, 34, 10, emotionTheme(80));
-  useUIFont(1);
-  M5.Display.setTextDatum(middle_center);
-  M5.Display.setTextColor(TFT_WHITE, emotionPanel(18));
-  M5.Display.setClipRect(14, 174, 292, 30);
-  M5.Display.drawString(message, 160, 189);
-  M5.Display.clearClipRect();
+  emoGfx->fillRoundRect(10, 172, 300, 34, 10, emotionPanel(18));
+  emoGfx->drawRoundRect(10, 172, 300, 34, 10, emotionTheme(80));
+  emoFont();
+  emoGfx->setTextDatum(middle_center);
+  emoGfx->setTextColor(TFT_WHITE, emotionPanel(18));
+  emoGfx->setClipRect(14, 174, 292, 30);
+  emoGfx->drawString(message, 160, 189);
+  emoGfx->clearClipRect();
 }
 
-// Long-press the middle button: reconnect to the database right away and
-// upload every record waiting in the offline queue.
+// Long-press the middle button: reconnect to the database right away and upload every record waiting in the
+// offline queue. The UI only posts the request; the network task does the work.
 void forceEmotionSync() {
   if (WiFi.status() != WL_CONNECTED) { drawEmotionSyncToast("Wi-Fi 未連線，無法同步"); return; }
+  if (emotionSyncJob == EMO_JOB_IDLE) emotionSyncJob = EMO_JOB_REQUESTED;
   drawEmotionSyncToast("重新連線資料庫並上傳離線資料…");
-  emotionApiState = EmotionApiState::Unknown;
-  bool connected = verifyEmotionApiConnection(true);
-  if (!connected && refreshEmotionApiToken()) connected = verifyEmotionApiConnection(true);
+}
+
+// Network task.
+void runEmotionForcedSync() {
+  bool connected = refreshEmotionApiToken() || refreshEmotionApiToken();
+  emotionApiLastChecked = millis();
   uint8_t before = emotionStorageReady ? countEmotionQueue() : 0;
   emotionPendingCount = before;
   uint8_t uploaded = 0;
-  while (connected && emotionPendingCount) {
+  while (connected && emotionPendingCount && !netPaused) {
     emotionLastQueueSyncAt = 0;  // bypass the 5 s background pacing
     if (!flushOneEmotionRecord()) break;
     ++uploaded;
   }
-  String result;
-  if (!connected) result = "資料庫連線失敗，請檢查登入或網路";
-  else if (!emotionStorageReady) result = "已連線；本機儲存未啟用，無離線資料";
-  else if (!before) result = "已重新連線，沒有待上傳的離線資料";
-  else result = "已連線，上傳 " + String(uploaded) + " 筆，剩 " + String(emotionPendingCount) + " 筆";
   Serial.printf("[emotion] forced sync: connected=%d uploaded=%u remaining=%u\n", connected ? 1 : 0, uploaded, emotionPendingCount);
+  emotionSyncConnected = connected;
+  emotionSyncBefore = before;
+  emotionSyncUploaded = uploaded;
+  emotionSyncJob = EMO_JOB_DONE;
+}
+
+// UI: show the result of a forced sync.
+void finishEmotionForcedSync() {
+  String result;
+  if (!emotionSyncConnected) result = "資料庫連線失敗，請檢查登入或網路";
+  else if (!emotionStorageReady) result = "已連線；本機儲存未啟用，無離線資料";
+  else if (!emotionSyncBefore) result = "已重新連線，沒有待上傳的離線資料";
+  else result = "已連線，上傳 " + String(emotionSyncUploaded) + " 筆，剩 " + String(emotionPendingCount) + " 筆";
+  emotionSyncJob = EMO_JOB_IDLE;
+  if (screenSleeping) return;
   if (screenNow == Screen::EmotionRecords) { emotionStatsCacheAt = 0; showEmotionRecords(true); }
-  else drawEmotionObservation();
+  else if (screenNow == Screen::EmotionObservation) drawEmotionObservation();
+  else if (screenNow == Screen::EmotionSettings) showEmotionSettings();
+  else return;
   drawEmotionSyncToast(result);
 }
 
@@ -5263,6 +5346,8 @@ void finishEmotionStatsFetch() {
 // Runs in the network task (never the UI thread): statistics requests, the offline-queue upload and the
 // periodic database connection check. The UI only gets a redraw request afterwards.
 void maintainEmotionBackground(uint32_t nowMs) {
+  if (emotionWithdrawJob == EMO_JOB_REQUESTED) { runEmotionWithdraw(); return; }
+  if (emotionSyncJob == EMO_JOB_REQUESTED) { runEmotionForcedSync(); return; }
   if (emotionStatsRequested) {
     emotionStatsRequested = false;
     DynamicJsonDocument* stats = new DynamicJsonDocument(3072);
@@ -5310,19 +5395,8 @@ void maintainEmotionBackground(uint32_t nowMs) {
 void showEmotionRecords(bool refresh) {
   emotionRecordsPage = 0;
   screenNow = Screen::EmotionRecords;
-  if (refresh) {
-    DynamicJsonDocument cached(4096);
-    if (loadEmotionStatsCache(cached)) {
-      applyEmotionStatistics(cached);
-      emotionRecordsState = EmotionRecordsState::Ready;
-      emotionPendingCount = countEmotionQueue();
-    } else emotionRecordsState = EmotionRecordsState::Loading;
-  }
+  if (refresh) loadEmotionRecordStats();   // cached numbers (if any) now, fresh ones from the network task
   drawEmotionRecords();
-  if (refresh) {
-    loadEmotionRecordStats();
-    drawEmotionRecords();
-  }
 }
 
 bool submitEmotionObservation() {
@@ -5331,7 +5405,6 @@ bool submitEmotionObservation() {
   time_t now = time(nullptr); struct tm utcNow;
   bool hasUtc = now >= 1700000000 && gmtime_r(&now, &utcNow);
   if (!hasUtc && WiFi.status() == WL_CONNECTED) { emotionSubmitMessage = "設備時間尚未同步，請連線後重試。"; drawEmotionObservation(); return false; }
-  emotionSubmitMessage = "送出中，請稍候…"; drawEmotionObservation();
   DynamicJsonDocument doc(6144);
   doc["user"] = emotionApiUserId;
   doc["local_id"] = emotionUuid();
@@ -5386,7 +5459,6 @@ bool submitEmotionObservation() {
     emotionSubmitMessage = WiFi.status() == WL_CONNECTED
       ? "已保存在設備，稍後自動同步，可按左鍵撤回。"
       : "已離線保存，連線後會自動同步，可按左鍵撤回。";
-    drawEmotionObservation();
     return true;
   }
   if (WiFi.status() != WL_CONNECTED) {
@@ -5394,6 +5466,7 @@ bool submitEmotionObservation() {
     drawEmotionObservation();
     return false;
   }
+  emotionSubmitMessage = "送出中，請稍候…"; drawEmotionObservation();
   NetLock netLock;  // direct upload (local storage unavailable): one HTTPS session at a time
   WiFiClientSecure secure; secure.setCACert(EMOTION_API_ROOT_CA);
   HTTPClient http; http.setTimeout(8000);
@@ -5421,14 +5494,12 @@ bool submitEmotionObservation() {
       emotionLastSubmittedPayload = body;
       emotionSubmitMessage = "已成功送出，可按左鍵撤回。";
     }
-    drawEmotionObservation();
     return true;
   }
   if (code < 0 && saveEmotionQueue(localId, body)) {
     emotionLastSubmittedId = "queued:" + localId;
     emotionLastSubmittedPayload = body;
     emotionSubmitMessage = "網路暫時不可用，已離線保存，稍後自動同步。";
-    drawEmotionObservation();
     return true;
   }
   emotionApiState = EmotionApiState::Disconnected; emotionApiLastChecked = millis();
@@ -5439,65 +5510,18 @@ bool submitEmotionObservation() {
   return false;
 }
 
-bool withdrawEmotionObservation() {
+// Network task: mark the uploaded record as deleted on the server.
+void runEmotionWithdraw() {
   NetLock netLock;  // one HTTPS session at a time
-  if (!emotionLastSubmittedId.length()) {
-    emotionSubmitMessage = "找不到剛送出的紀錄，無法撤回。";
-    drawEmotionObservation();
-    return false;
-  }
-  if (emotionLastSubmittedId.startsWith("queued:")) {
-    if (!emotionStorageReady) { emotionSubmitMessage = "本機儲存未啟動，無法撤回佇列紀錄。"; drawEmotionObservation(); return false; }
-    String localId = emotionLastSubmittedId.substring(7);
-    File input = SPIFFS.open("/emotion_queue.json", FILE_READ);
-    DynamicJsonDocument queue(32768);
-    if (input) { deserializeJson(queue, input); input.close(); }
-    JsonArray items = queue.as<JsonArray>();
-    for (size_t i = 0; i < items.size(); ++i) {
-      if (String((const char*)(items[i]["local_id"] | "")) == localId) { items.remove(i); break; }
-    }
-    File output = SPIFFS.open("/emotion_queue.json", FILE_WRITE);
-    if (!output) { emotionSubmitMessage = "無法撤回離線佇列紀錄。"; drawEmotionObservation(); return false; }
-    serializeJson(queue, output); output.close();
-    emotionPendingCount = queue.size();
-    emotionLastSubmittedId = ""; emotionLastSubmittedPayload = "";
-    emotionSubmitCompleted = false; emotionSubmitArmed = false;
-    emotionSubmitMessage = "已取消尚未同步的離線紀錄。";
-    drawEmotionObservation();
-    return true;
-  }
-  if (WiFi.status() != WL_CONNECTED || !emotionApiConfigured()) {
-    emotionSubmitMessage = "資料庫未連線，暫時無法撤回。";
-    drawEmotionObservation();
-    return false;
-  }
-  emotionSubmitMessage = "正在撤回…";
-  drawEmotionObservation();
-  DynamicJsonDocument withdrawDoc(6144);
-  if (!emotionLastSubmittedPayload.length() || deserializeJson(withdrawDoc, emotionLastSubmittedPayload)) {
-    emotionSubmitMessage = "找不到原始紀錄內容，無法安全撤回。";
-    drawEmotionObservation();
-    return false;
-  }
-  time_t now = time(nullptr); struct tm utcNow;
-  if (now < 1700000000 || !gmtime_r(&now, &utcNow)) {
-    emotionSubmitMessage = "設備時間尚未同步，暫時無法撤回。";
-    drawEmotionObservation();
-    return false;
-  }
-  char updatedAt[32]; strftime(updatedAt, sizeof(updatedAt), "%Y-%m-%dT%H:%M:%S.000Z", &utcNow);
-  withdrawDoc["deleted"] = true;
-  withdrawDoc["client_updated_at"] = updatedAt;
-  String withdrawBody; serializeJson(withdrawDoc, withdrawBody);
   String base = normalizeEmotionApiBase(emotionApiBase);
-  String endpoint = base + "/api/collections/entries/records/" + emotionLastSubmittedId;
+  String endpoint = base + "/api/collections/entries/records/" + emotionWithdrawId;
   WiFiClientSecure secure; secure.setCACert(EMOTION_API_ROOT_CA);
   HTTPClient http; http.setTimeout(8000);
   int code = -1;
   if (base.length() && http.begin(secure, endpoint)) {
     http.addHeader("Content-Type", "application/json");
     http.addHeader("Authorization", "Bearer " + emotionApiToken);
-    code = http.sendRequest("PATCH", withdrawBody);
+    code = http.sendRequest("PATCH", emotionWithdrawBody);
     http.end(); secure.stop();
   }
   if (code == 401 && refreshEmotionApiToken()) {
@@ -5506,10 +5530,22 @@ bool withdrawEmotionObservation() {
     if (retry.begin(retrySecure, endpoint)) {
       retry.addHeader("Content-Type", "application/json");
       retry.addHeader("Authorization", "Bearer " + emotionApiToken);
-      code = retry.sendRequest("PATCH", withdrawBody);
+      code = retry.sendRequest("PATCH", emotionWithdrawBody);
       retry.end(); retrySecure.stop();
     }
   }
+  Serial.printf("[emotion] withdraw HTTP %d\n", code);
+  emotionWithdrawCode = code;
+  emotionWithdrawJob = EMO_JOB_DONE;
+}
+
+// UI: apply the result, unless the user has already moved on to another record.
+void finishEmotionWithdraw() {
+  int code = emotionWithdrawCode;
+  bool sameRecord = emotionLastSubmittedId == emotionWithdrawId;
+  emotionWithdrawBody = "";
+  emotionWithdrawJob = EMO_JOB_IDLE;
+  if (!sameRecord) return;
   if (code == 200 || code == 204) {
     emotionLastSubmittedId = "";
     emotionLastSubmittedPayload = "";
@@ -5518,27 +5554,84 @@ bool withdrawEmotionObservation() {
     emotionSubmitMessage = "已撤回，可修改後重新送出。";
     emotionApiState = EmotionApiState::Connected;
     emotionApiLastChecked = millis();
-    drawEmotionObservation();
-    return true;
-  }
-  if (code == 404) emotionSubmitMessage = "這筆紀錄已不存在。";
+  } else if (code == 404) emotionSubmitMessage = "這筆紀錄已不存在。";
   else if (code == 401) emotionSubmitMessage = "登入已過期，請重新登入後撤回。";
   else emotionSubmitMessage = "撤回失敗（HTTP " + String(code) + "）。";
-  drawEmotionObservation();
-  return false;
+  if (!screenSleeping) drawEmotionObservation();
+}
+
+// UI: never waits for the network. A record still in the local queue is removed here; an uploaded one is
+// handed to the network task.
+void withdrawEmotionObservation() {
+  auto show = [](const char* message) { emotionSubmitMessage = message; drawEmotionObservation(); };
+  if (emotionWithdrawJob != EMO_JOB_IDLE) {
+    show(emotionLastSubmittedId == emotionWithdrawId ? "正在撤回…" : "上一筆仍在撤回中，請稍後再試。"); return;
+  }
+  if (!emotionLastSubmittedId.length()) { show("找不到剛送出的紀錄，無法撤回。"); return; }
+  if (emotionLastSubmittedId.startsWith("queued:")) {
+    if (!emotionStorageReady) { show("本機儲存未啟動，無法撤回佇列紀錄。"); return; }
+    String localId = emotionLastSubmittedId.substring(7);
+    const char* message = nullptr;
+    {
+      EmoQueueLock queueLock;
+      if (localId == emotionUploadingId) message = "這筆紀錄正在上傳，請稍後再撤回。";
+      else if (localId == emotionSyncedLocalId) {
+        if (emotionSyncedServerId.length()) emotionLastSubmittedId = emotionSyncedServerId;   // withdraw it on the server
+        else message = "紀錄已上傳，但無法取得編號撤回。";
+      } else {
+        File input = SPIFFS.open("/emotion_queue.json", FILE_READ);
+        DynamicJsonDocument queue(32768);
+        if (input) { deserializeJson(queue, input); input.close(); }
+        JsonArray items = queue.as<JsonArray>();
+        bool removed = false;
+        for (size_t i = 0; i < items.size(); ++i) {
+          if (String((const char*)(items[i]["local_id"] | "")) == localId) { items.remove(i); removed = true; break; }
+        }
+        if (!removed) message = "找不到剛送出的紀錄，無法撤回。";
+        else {
+          File output = SPIFFS.open("/emotion_queue.json", FILE_WRITE);
+          if (!output) message = "無法撤回離線佇列紀錄。";
+          else {
+            serializeJson(queue, output); output.close();
+            emotionPendingCount = queue.size();
+            emotionLastSubmittedId = ""; emotionLastSubmittedPayload = "";
+            emotionSubmitCompleted = false; emotionSubmitArmed = false;
+            message = "已取消尚未同步的離線紀錄。";
+          }
+        }
+      }
+    }
+    if (message) { show(message); return; }
+  }
+  if (WiFi.status() != WL_CONNECTED || !emotionApiConfigured()) { show("資料庫未連線，暫時無法撤回。"); return; }
+  DynamicJsonDocument withdrawDoc(6144);
+  if (!emotionLastSubmittedPayload.length() || deserializeJson(withdrawDoc, emotionLastSubmittedPayload)) {
+    show("找不到原始紀錄內容，無法安全撤回。"); return;
+  }
+  time_t now = time(nullptr); struct tm utcNow;
+  if (now < 1700000000 || !gmtime_r(&now, &utcNow)) { show("設備時間尚未同步，暫時無法撤回。"); return; }
+  char updatedAt[32]; strftime(updatedAt, sizeof(updatedAt), "%Y-%m-%dT%H:%M:%S.000Z", &utcNow);
+  withdrawDoc["deleted"] = true;
+  withdrawDoc["client_updated_at"] = updatedAt;
+  emotionWithdrawBody = "";
+  serializeJson(withdrawDoc, emotionWithdrawBody);
+  emotionWithdrawId = emotionLastSubmittedId;
+  emotionWithdrawJob = EMO_JOB_REQUESTED;
+  show("正在撤回…");
 }
 
 void drawEmotionReminder() {
   screenNow = Screen::EmotionReminder;
+  EmoFrame frame;
   drawEmotionMatrixBackground();
   uint16_t panel = emotionPanel(14);
-  M5.Display.fillRoundRect(18, 28, 284, 159, 18, panel);
-  M5.Display.drawRoundRect(18, 28, 284, 159, 18, emotionTheme(85));
-  useUIMediumFont(); M5.Display.setTextColor(emotionTheme(100), panel); M5.Display.setTextDatum(middle_center);
-  M5.Display.drawString("情緒觀察提醒", 160, 63);
-  useUIFont(1); M5.Display.setTextColor(TFT_WHITE, panel);
-  M5.Display.drawString("停一下，留意此刻的感受", 160, 102);
-  M5.Display.drawString("填寫約需 1 分鐘，可隨時取消", 160, 130);
+  emoGfx->fillRoundRect(18, 28, 284, 159, 18, panel);
+  emoGfx->drawRoundRect(18, 28, 284, 159, 18, emotionTheme(85));
+  emoMediumFont(); emoGfx->setTextColor(emotionTheme(100), panel); emoGfx->setTextDatum(middle_center);
+  emoGfx->drawString("情緒觀察提醒", 160, 63);
+  emoFont(); emoGfx->setTextColor(TFT_WHITE, panel);
+  emoGfx->drawString("停一下，留意此刻的感受", 160, 102);
+  emoGfx->drawString("填寫約需 1 分鐘，可隨時取消", 160, 130);
   drawEmotionBottomBar("開始填寫", "稍後", "關閉");
 }
 
@@ -5607,13 +5700,45 @@ void checkEmotionReminder(uint32_t nowMs, const m5::rtc_datetime_t& dt) {
   }
 }
 
+uint8_t emotionHoldZoneAt(int x, int y) {
+  if (y < 210) return 0;
+  if (x >= 214) return screenNow == Screen::EmotionObservation ? 2 : 0;
+  return x >= 107 ? 1 : 0;
+}
+
+// Acts as soon as a bottom button has been held long enough. Returns true while the touch belongs to a long press.
+bool handleEmotionHold(const m5::touch_detail_t& t) {
+  uint32_t nowMs = millis();
+  if (t.wasPressed()) {
+    emotionHoldFired = false;
+    emotionHoldZone = (screenNow == Screen::EmotionObservation || screenNow == Screen::EmotionRecords) ? emotionHoldZoneAt(t.x, t.y) : 0;
+    emotionHoldMs = 0; emotionHoldSeenAt = nowMs;
+  }
+  if (emotionHoldFired) {
+    if (t.wasReleased()) emotionHoldFired = false;
+    return true;
+  }
+  if (!emotionHoldZone || !t.isPressed()) return false;
+  if (emotionHoldZoneAt(t.x, t.y) != emotionHoldZone) { emotionHoldZone = 0; return false; }
+  emotionHoldMs += min<uint32_t>(nowMs - emotionHoldSeenAt, 100);
+  emotionHoldSeenAt = nowMs;
+  if (emotionHoldMs < 700) return false;
+  uint8_t zone = emotionHoldZone;
+  emotionHoldZone = 0; emotionHoldFired = true;
+  haptic(20);
+  if (zone == 1) forceEmotionSync();
+  else {
+    emotionSubmitArmed = false; emotionSubmitMessage = "";
+    if (emotionReminderEnd) stopEmotionReminder();
+    else { emotionSettingsPage = 0; showEmotionSettings(); }
+  }
+  return true;
+}
+
 void handleEmotionTouch(const m5::touch_detail_t& t) {
+  if (handleEmotionHold(t)) return;
   if (screenNow == Screen::EmotionRecords) {
-    if (t.wasPressed()) emotionMiddlePressedAt = (t.y >= 210 && t.x >= 107 && t.x < 214) ? millis() : 0;
     if (!t.wasReleased()) return;
-    if (t.y >= 210 && t.x >= 107 && t.x < 214 && emotionMiddlePressedAt && millis() - emotionMiddlePressedAt >= 700UL) {
-      emotionMiddlePressedAt = 0; haptic(20); forceEmotionSync(); return;
-    }
     if (t.y >= 210) {
       haptic(12);
       if (t.x < 107 && emotionRecordsPage) { emotionRecordsPage = 0; drawEmotionRecords(); }
@@ -5683,15 +5808,10 @@ void handleEmotionTouch(const m5::touch_detail_t& t) {
     saveSettings(); showEmotionSettings();
     return;
   }
-  if (t.wasPressed()) {
-    emotionCancelPressValid = t.y >= 210 && t.x >= 214;
-    emotionCancelPressedAt = emotionCancelPressValid ? millis() : 0;
-    emotionMiddlePressedAt = (t.y >= 210 && t.x >= 107 && t.x < 214) ? millis() : 0;
-  }
   if (emotionApiConfigured() && emotionFormPage == 4 && t.isPressed() && t.y >= 115 && t.y < 195) {
     int next = constrain((int)map(constrain((int)t.x, 28, 292), 28, 292, 5, 120), 5, 120);
     next = constrain(((next + 2) / 5) * 5, 5, 120);
-    if (next != emotionIndexPercent) { emotionIndexPercent = next; drawEmotionObservation(); }
+    if (next != emotionIndexPercent) { emotionIndexPercent = next; updateEmotionIndexPanel(); }
     return;
   }
   if (!t.wasReleased()) return;
@@ -5701,18 +5821,10 @@ void handleEmotionTouch(const m5::touch_detail_t& t) {
     drawEmotionObservation();
     return;
   }
-  if (t.y >= 210 && t.x >= 107 && t.x < 214 && emotionMiddlePressedAt && millis() - emotionMiddlePressedAt >= 700UL) {
-    emotionMiddlePressedAt = 0;
-    forceEmotionSync();
-    return;
-  }
   if (t.y >= 210) {
     if (t.x >= 214) {
-      bool longPress = emotionCancelPressValid && emotionCancelPressedAt && millis() - emotionCancelPressedAt >= 700UL;
-      emotionCancelPressValid = false; emotionCancelPressedAt = 0;
       emotionSubmitArmed = false; emotionSubmitMessage = "";
       if (emotionReminderEnd) stopEmotionReminder();
-      else if (longPress) { emotionSettingsPage = 0; showEmotionSettings(); }
       else { screenNow = Screen::Clock; drawClock(true); drawAstronaut(); }
     } else if (t.x < 107 && emotionFormPage == 7 && emotionSubmitCompleted) {
       withdrawEmotionObservation();
@@ -5742,7 +5854,6 @@ void handleEmotionTouch(const m5::touch_detail_t& t) {
     }
     return;
   }
-  emotionCancelPressValid = false; emotionCancelPressedAt = 0;
   if (!emotionApiConfigured()) return;
   if (emotionFormPage == 0) {
     if (t.y >= 48 && t.y < 160) {
@@ -10992,6 +11103,10 @@ void loop() {
   SLOW_SECTION("signal", pollSignalMessages(nowMs));
 
   if (emotionStatsDone) finishEmotionStatsFetch();
+  if (emotionSyncJob == EMO_JOB_DONE) finishEmotionForcedSync();
+  if (emotionWithdrawJob == EMO_JOB_DONE) finishEmotionWithdraw();
+  if (emotionCanvas.getBuffer() && screenNow != Screen::EmotionObservation && screenNow != Screen::EmotionRecords
+      && screenNow != Screen::EmotionSettings && screenNow != Screen::EmotionReminder) emotionCanvas.deleteSprite();
   if (teamsLoginChanged) { teamsLoginChanged = false; if (screenNow == Screen::MessageHub && !screenSleeping) drawMessageHub(); }
   if (screenNow == Screen::EmotionObservation || screenNow == Screen::EmotionRecords || screenNow == Screen::EmotionSettings) {
     // The network work itself runs in the network task (maintainEmotionBackground); here only the redraws.
