@@ -1,7 +1,7 @@
 {
-  "version": "3.0.44",
+  "version": "3.0.45",
   "url": "https://raw.githubusercontent.com/houtacheng/m5stack-core2-space-clock/main/firmware/SpaceClockNative-OTA.bin",
-  "sha256": "0d474d7354292b33d7e54c7f032493769fdda480c3173450508c8962fcce6eab",
-  "size": 5990096,
-  "notes": "Network debug interface (tools/clockctl.py), automatic daylight saving also offline, Teams 'sign in again' notice on the message hub, main-loop watchdog with previous-boot report, Wi-Fi stays awake on external power, smoother message list and MQTT, steadier Companion (shared link for all pages), faster emotion observation, Wi-Fi networks remembered automatically."
+  "sha256": "820a222c9d7b45fac9b6b8f9957a4d7812709630540778f876d962d425dc44c3",
+  "size": 5994800,
+  "notes": "Emotion observation is more responsive: pages redraw without flicker, the intensity slider follows the finger, withdraw and long-press sync no longer freeze the screen, and a busy moment no longer turns a tap into a long press. Fixes a withdraw that reported success after the record had already been uploaded."
 }
